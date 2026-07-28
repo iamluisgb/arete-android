@@ -1,6 +1,6 @@
 # Areté Android — Backlog & Canvas
 
-> Última actualización: 2026-05-14
+> Última actualización: 2026-07-28
 
 ---
 
@@ -21,6 +21,7 @@ PWA de fitness (Areté) empaquetada como app Android nativa vía Capacitor 8.3.1
 
 ### Ya validado
 - ✅ GPS background con pantalla bloqueada (foreground service nativo + buffer en SharedPreferences + resync al volver)
+  - ⚠️ Funciona, pero la implementación del buffer arrastra deuda medida: ver BUG-003 (coste cuadrático de escritura), BUG-004 (carrera al drenar) y BUG-005 (servicio sin tope de vida)
 - ✅ Header / safe-area en Android 16: inyección nativa de `--safe-area-inset-*` desde `MainActivity` con 5 retries para ganar la carrera al plugin SystemBars
 - ✅ Auto-pause re-habilitado por defecto
 
@@ -33,6 +34,8 @@ PWA de fitness (Areté) empaquetada como app Android nativa vía Capacitor 8.3.1
 
 ### Riesgos abiertos
 - Auto-pause no detecta inmovilidad real (P1)
+- El buffer de GPS escribe ~800 MB a flash en una carrera de 1 h a 1 s (BUG-003, P1)
+- Pérdida silenciosa de puntos al drenar el buffer (BUG-004, P1)
 
 ---
 
@@ -316,6 +319,83 @@ Ya no es necesario: nuestro `LocationTrackingService` nativo cumple esa función
 - ✅ Build pasa (`gradlew assembleDebug` SUCCESS)
 - 🟡 Pendiente validación en Pixel 7a real: carrera de 30 min con pantalla bloqueada sigue registrando GPS sin pérdida (el FGS nativo es ahora el único sostén — esto valida que efectivamente lo era ya)
 - 🟡 Pendiente: confirmar que no aparece ningún ítem de "reproducción de audio" en el panel de notificaciones durante una carrera
+
+---
+
+### BUG-003 · 🟡 P1 — El buffer de GPS reescribe SharedPreferences entero en cada fix (coste cuadrático)
+
+**Síntoma**
+No hay síntoma visible todavía: el GPS funciona. Es un coste oculto que crece con la duración de la carrera y que se paga en CPU, batería y escrituras a flash — justo lo contrario de lo que busca el foreground service.
+
+**Causa**
+[`LocationTrackingService.persistLocation()`](android/app/src/main/java/com/arete/app/location/LocationTrackingService.java#L185) lee la cadena completa del buffer, la parsea a `JSONArray`, añade un punto y **reescribe el array entero** en `SharedPreferences`. Se ejecuta en **cada** fix (`LocationRequest` a 2 s con mínimo de 1 s). Además `apply()` reescribe el fichero XML completo, no un delta.
+
+El resultado es O(n²) sobre la duración de la carrera:
+
+| Carrera | Puntos | Buffer final | Bytes reescritos acumulados |
+|---|---|---|---|
+| 1 h a 2 s | 1.800 | 236 KB | **207 MB** |
+| 1 h a 1 s | 3.600 | 471 KB | **828 MB** |
+| 3 h a 2 s | 5.400 | 707 KB | **1,8 GB** |
+
+(134 bytes por punto serializado, medido sobre el JSON real que emite `handleLocation`.)
+
+**Agravante**
+`handleLocation()` persiste **siempre**, también con la app en primer plano y el listener en vivo ya entregando el punto. El buffer sólo tiene sentido mientras el WebView está suspendido, así que en una carrera con pantalla encendida todo ese coste es puro desperdicio.
+
+**Plan**
+1. Mantener los puntos en una `List` en memoria y volcar **por lotes**: cada 30-60 s, en `onTaskRemoved`/`onDestroy`, y cuando la app pase a background.
+2. Cambiar el soporte: fichero append-only (una línea JSON por punto) o la tabla SQLite que ya entra con FEAT-006. `SharedPreferences` mantiene todo el mapa en memoria y reescribe el XML completo; no está pensada para esto.
+3. Opcional: no persistir mientras haya un cliente vivo consumiendo `locationUpdate`, y empezar a bufferizar sólo al perder el foreground. Requiere que el plugin avise al servicio del cambio de visibilidad.
+
+**Aceptación**
+- Carrera de 1 h: bytes escritos por el servicio en el mismo orden de magnitud que el buffer final (cientos de KB), no cientos de MB.
+- Sin pérdida de puntos respecto al comportamiento actual en carrera con pantalla bloqueada.
+
+---
+
+### BUG-004 · 🟡 P1 — Carrera de datos al drenar el buffer: se pierden puntos en silencio
+
+**Síntoma**
+Huecos esporádicos e inexplicables en la ruta, de uno o dos puntos, al volver a la app tras tener la pantalla bloqueada. No hay error ni aviso.
+
+**Causa**
+[`resyncFromService()`](www/js/ui/running-tracker.js#L485) hace dos llamadas separadas por el puente de Capacitor:
+
+```js
+const result = await plugin.getBufferedLocations();  // ①
+// … replay de los puntos …
+await plugin.clearBuffer();                          // ②
+```
+
+Entre ① y ② hay dos saltos por el puente más el bucle de replay. Cualquier fix que el servicio escriba en esa ventana se borra en ② **sin haberse leído nunca**. Con el `LocationRequest` a 1-2 s la ventana basta para perder puntos de vez en cuando.
+
+**Plan**
+1. Hacer el drenaje atómico en nativo: un único `PluginMethod` (`drainBuffer`) que lea y vacíe bajo el mismo lock, devolviendo lo leído.
+2. Alternativa si se prefiere mantener dos llamadas: que `clearBuffer` acepte un `untilTimestamp` y borre sólo hasta el último punto entregado, dejando intacto lo que llegó después.
+3. La opción 1 es preferible: menos superficie y no depende de que el cliente pase bien el timestamp.
+
+**Aceptación**
+- Test instrumentado: inyectar fixes a 1 s mientras se ejecuta un drenaje; ningún punto se pierde.
+
+---
+
+### BUG-005 · 🔴 P2 — El servicio puede sobrevivir a la app y mantener el wake lock hasta 6 h
+
+**Síntoma**
+Caso raro pero caro: si Android mata el proceso a mitad de carrera y el usuario no vuelve a abrir la app, `START_STICKY` reinicia el servicio, que retoma el tracking y vuelve a coger el `PARTIAL_WAKE_LOCK` con tope de 6 h ([`acquireWakeLock`](android/app/src/main/java/com/arete/app/location/LocationTrackingService.java#L195)). GPS a máxima precisión y CPU despierta durante horas, sin nadie escuchando.
+
+**Matiz**
+El reinicio en sí es deseable — es lo que salva la carrera cuando el sistema recicla el proceso. Lo que falta es un límite superior.
+
+**Plan**
+1. Persistir el instante de inicio de la carrera; al reiniciar por `START_STICKY`, si han pasado más de N horas (¿4?), no retomar: parar el servicio y dejar el buffer para el resync.
+2. Watchdog de cliente: si nadie llama a `getBufferedLocations`/`drainBuffer` en X horas, autodetenerse.
+3. Acción "Terminar carrera" en la propia notificación del foreground service, que hoy sólo abre la app.
+
+**Aceptación**
+- Matar el proceso a mitad de carrera y no reabrir: el servicio se detiene solo antes del tope de wake lock.
+- La notificación permite terminar la carrera sin abrir la app.
 
 ---
 
@@ -825,12 +905,17 @@ Resolver las preguntas abiertas que tienen bloqueadas las features. 1-2 sesiones
 
 ---
 
-### 🐛 Sprint 1 — Cerrar deuda + pulir running *(2-3 días)*
+### 🐛 Sprint 1 — Cerrar deuda + pulir running *(3-4 días)*
 
-Dos cambios contenidos al flujo de carrera, ambos en `running-tracker.js` / `running.js`. Agrupados porque tocan el mismo área y reducen el coste de testing.
+Cambios contenidos al flujo de carrera, entre `running-tracker.js` / `running.js` y el plugin nativo `AreteLocation`. Agrupados porque tocan el mismo área y reducen el coste de testing.
 
+- **BUG-003 · P1** — Buffer de GPS con coste cuadrático: ~800 MB escritos a flash en 1 h de carrera. Volcado por lotes + soporte append-only o SQLite. **Primero de la lista**: es el que más cuesta en batería y el que peor envejece según se alargan las carreras.
+- **BUG-004 · P1** — Carrera de datos al drenar el buffer: se pierden puntos en silencio. Un `drainBuffer` atómico en nativo. Va junto a BUG-003 porque toca el mismo código.
 - **BUG-002 · P1** — Auto-pause no detecta inmovilidad. Repro con `adb emu geo fix` coords fijas o salida a la calle.
 - **FEAT-007 · P2** — Mapa interactivo (pan/zoom) durante la carrera. ~1-2 h. Activar `dragging/touchZoom/scrollWheelZoom` + smart-follow + botón "Centrar".
+- **BUG-005 · P2** — Tope de vida del foreground service + acción "Terminar" en la notificación. Independiente de los anteriores; se puede dejar caer si el sprint se alarga.
+
+> Nota sobre BUG-003: si FEAT-006 Fase 1 (SQLite) ya está en `main`, el volcado del buffer debería ir directo a una tabla en vez de a un fichero, y este bug deja de ser deuda para convertirse en parte de la migración.
 
 Salida del sprint: el flujo de carrera queda pulido y la mesa limpia para entrar en features.
 
