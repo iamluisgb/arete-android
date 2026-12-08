@@ -1,5 +1,11 @@
 # Areté Android [![Build Areté Android](https://github.com/iamluisgb/arete-android/actions/workflows/build-android.yml/badge.svg)](https://github.com/iamluisgb/arete-android/actions/workflows/build-android.yml)
 
+> **Archivado (8-dic-2026).** Este wrapper de Capacitor envolvía la PWA entera y se quedó atrás
+> respecto a ella. Lo sustituye **Areté Run**, una app nativa pequeña que solo graba y guía las
+> carreras del plan y se las devuelve a la PWA: plan en
+> [`arete/docs/PLAN-ARETE-RUN.md`](https://github.com/iamluisgb/arete/blob/main/docs/PLAN-ARETE-RUN.md).
+> El [BACKLOG](BACKLOG.md) queda como lista de errores que no repetir (BUG-003/004/005 del buffer GPS).
+
 Capacitor wrapper para la PWA de Areté. App Android nativa con GPS en background, Google Sign-In nativo y Google Drive backup.
 
 ## Requisitos
